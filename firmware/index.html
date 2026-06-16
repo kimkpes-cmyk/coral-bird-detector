@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Coral Bird Detector</title>
+
+  <script type="text/javascript">
+    // Shawn-style canvas approach:
+    // 1. Fetch image from /camera_stream
+    // 2. Fetch bbox JSON from /bboxes
+    // 3. Draw image on canvas
+    // 4. Draw boxes on the same canvas
+
+    const imgUrl = "/camera_stream";
+    const bboxUrl = "/bboxes";
+
+    const fetchImageTimeout = 3000;
+    const fetchBboxTimeout = 3000;
+    const loopDelayMs = 50;
+
+    let rawImageData = null;
+
+    function sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function timeout(ms, promise) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error("Timeout after " + ms + " ms"));
+        }, ms);
+
+        promise.then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (error) => {
+            clearTimeout(timer);
+            reject(error);
+          }
+        );
+      });
+    }
+
+    function extractFirstJsonObject(text) {
+      const start = text.indexOf("{");
+
+      if (start < 0) {
+        throw new Error("No JSON object found");
+      }
+
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+
+      for (let i = start; i < text.length; i++) {
+        const ch = text[i];
+
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+
+        if (ch === "\\") {
+          escaped = true;
+          continue;
+        }
+
+        if (ch === "\"") {
+          inString = !inString;
+          continue;
+        }
+
+        if (!inString) {
+          if (ch === "{") {
+            depth++;
+          } else if (ch === "}") {
+            depth--;
+
+            if (depth === 0) {
+              return text.substring(start, i + 1);
+            }
+          }
+        }
+      }
+
+      throw new Error("Incomplete JSON object");
+    }
+
+    function parseBboxJson(text) {
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        const clean = extractFirstJsonObject(text);
+        return JSON.parse(clean);
+      }
+    }
+
+    function drawBoundingBoxes(ctx, bboxes, canvas) {
+      if (!bboxes || bboxes.length === 0) {
+        return;
+      }
+
+      bboxes.forEach((bbox) => {
+        const score = Number(bbox.score || 0);
+        const label = (bbox.label || "bird") + " " + score.toFixed(2);
+
+        let xmin = Number(bbox.xmin) * canvas.width;
+        let ymin = Number(bbox.ymin) * canvas.height;
+        let xmax = Number(bbox.xmax) * canvas.width;
+        let ymax = Number(bbox.ymax) * canvas.height;
+
+        // This makes full-image boxes visible.
+        const inset = 8;
+
+        xmin = Math.max(xmin, inset);
+        ymin = Math.max(ymin, inset);
+        xmax = Math.min(xmax, canvas.width - inset);
+        ymax = Math.min(ymax, canvas.height - inset);
+
+        const boxW = xmax - xmin;
+        const boxH = ymax - ymin;
+
+        if (boxW <= 5 || boxH <= 5) {
+          return;
+        }
+
+        // Outer red box.
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = "#ff0000";
+        ctx.strokeRect(xmin, ymin, boxW, boxH);
+
+        // Inner green box.
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "#00ff00";
+        ctx.strokeRect(xmin + 3, ymin + 3, boxW - 6, boxH - 6);
+
+        // Label background.
+        ctx.font = "bold 20px Arial";
+        const textWidth = ctx.measureText(label).width + 14;
+        const labelHeight = 28;
+        const labelY = Math.max(0, ymin - labelHeight);
+
+        ctx.fillStyle = "#ff0000";
+        ctx.fillRect(xmin, labelY, textWidth, labelHeight);
+
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(label, xmin + 7, labelY + 21);
+      });
+    }
+
+    function saveImage() {
+      const imageLabel = document.getElementById("image-label").value || "image";
+
+      const randomHex = Math.floor(Math.random() * 0x100000000)
+        .toString(16)
+        .padStart(8, "0");
+
+      if (rawImageData) {
+        const imageBlob = new Blob([rawImageData], { type: "image/jpeg" });
+        const filename = imageLabel + "." + randomHex + ".jpg";
+
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(imageBlob);
+        a.download = filename;
+        a.style.display = "none";
+
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } else {
+        console.error("No raw image data available.");
+      }
+    }
+
+    async function fetchImageBlob() {
+      const response = await timeout(
+        fetchImageTimeout,
+        fetch(imgUrl + "?t=" + Date.now())
+      );
+
+      return await timeout(fetchImageTimeout, response.blob());
+    }
+
+    async function fetchBboxes() {
+      const response = await timeout(
+        fetchBboxTimeout,
+        fetch(bboxUrl + "?t=" + Date.now())
+      );
+
+      const text = await timeout(fetchBboxTimeout, response.text());
+
+      document.getElementById("json-output").textContent = text;
+
+      return parseBboxJson(text);
+    }
+
+    async function drawImageAndBoxes(imageBlob, bboxInfo) {
+      const canvas = document.getElementById("cam_canvas");
+      const ctx = canvas.getContext("2d");
+      const img = new Image();
+
+      return new Promise((resolve, reject) => {
+        img.onload = () => {
+          const zoom = Number(document.getElementById("image-zoom").value || 1);
+
+          canvas.width = img.width * zoom;
+          canvas.height = img.height * zoom;
+
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          // Draw image first.
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+          // Draw bounding boxes on the same canvas.
+          if (bboxInfo && bboxInfo.bboxes) {
+            drawBoundingBoxes(ctx, bboxInfo.bboxes, canvas);
+          }
+
+          const fps = bboxInfo && bboxInfo.dtime > 0
+            ? 1000 / Number(bboxInfo.dtime)
+            : 0;
+
+          const maxScore = Number(bboxInfo.max_score || 0);
+          const accepted = Number(bboxInfo.accepted || 0);
+          const dtime = Number(bboxInfo.dtime || 0);
+
+          document.getElementById("dynamic-fps-label").textContent =
+            "FPS: " + fps.toFixed(2) +
+            " | max_score: " + maxScore.toFixed(3) +
+            " | accepted: " + accepted +
+            " | dtime: " + dtime + "ms";
+
+          URL.revokeObjectURL(img.src);
+          resolve();
+        };
+
+        img.onerror = reject;
+        img.src = URL.createObjectURL(imageBlob);
+      });
+    }
+
+    async function updateImage() {
+      const saveImageBtn = document.getElementById("save-image-button");
+      saveImageBtn.addEventListener("click", saveImage);
+
+      while (true) {
+        try {
+          const imageBlob = await fetchImageBlob();
+
+          rawImageData = await imageBlob.arrayBuffer();
+
+          const bboxInfo = await fetchBboxes();
+
+          await drawImageAndBoxes(imageBlob, bboxInfo);
+        } catch (error) {
+          console.error(error);
+
+          document.getElementById("dynamic-fps-label").textContent =
+            "Error: " + error;
+        }
+
+        await sleep(loopDelayMs);
+      }
+    }
+  </script>
+
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      background: #111111;
+      color: #fd5e4d;
+      font-family: Arial, sans-serif;
+    }
+
+    #main-container {
+      border: 1px solid #53bfc1;
+      max-width: 100%;
+    }
+
+    #coral-cam-title-container {
+      white-space: nowrap;
+      height: 45px;
+      background: #fd5e4d;
+      border-bottom: 1px solid #53bfc1;
+    }
+
+    .coral-cam-title {
+      line-height: 45px;
+      font-size: 30px;
+      display: inline-block;
+      color: #f5d0cb;
+      padding-left: 10px;
+    }
+
+    #settings-save-menu {
+      height: 50px;
+      background: #f5d0cb;
+      border-top: 1px solid #53bfc1;
+      color: #000000;
+    }
+
+    #dynamic-fps-label {
+      min-height: 30px;
+      color: #000000;
+      background: #f5d0cb;
+      padding-left: 10px;
+      line-height: 30px;
+    }
+
+    .input-label {
+      padding-left: 10px;
+    }
+
+    #cam_canvas {
+      display: block;
+      background: #000000;
+      max-width: 100%;
+    }
+
+    #json-output {
+      background: #222222;
+      color: #ffffff;
+      padding: 10px;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      font-size: 12px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+
+<body id="body" onload="updateImage()">
+  <div id="main-container">
+    <div id="coral-cam-title-container">
+      <label class="coral-cam-title">Coral Bird Detector</label>
+    </div>
+
+    <div id="settings-save-menu">
+      <div style="margin-top: 10px"></div>
+
+      <label for="image-zoom" class="input-label">Zoom:</label>
+      <input id="image-zoom" type="number" style="width: 40px;" required value="1">
+
+      <label for="image-label" class="input-label">Label:</label>
+      <input id="image-label" type="text" required value="bird">
+
+      <button id="save-image-button">Save Image</button>
+    </div>
+
+    <div id="dynamic-fps-label">
+      FPS: N/A
+    </div>
+
+    <canvas id="cam_canvas"></canvas>
+
+    <h3 style="padding-left:10px;">Detection JSON</h3>
+    <pre id="json-output">Waiting for /bboxes...</pre>
+  </div>
+</body>
+</html>
